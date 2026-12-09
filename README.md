@@ -141,6 +141,17 @@ wdd setup --client claude-desktop,cursor  # Target specific clients
 wdd ports --watch                         # Live-refresh listening dev ports
 ```
 
+### Supported MCP clients
+
+| Client | Default config file (Windows) | Scope |
+|---|---|---|
+| Claude Desktop | `%APPDATA%\Claude\claude_desktop_config.json` | Global |
+| Claude Code | `<project>\.mcp.json` | Per project |
+| Cursor | `%USERPROFILE%\.cursor\mcp.json` | Global |
+| VS Code | `<project>\.vscode\mcp.json` | Per project |
+
+`wdd setup` writes the server entry to these files automatically (with a `.bak` backup first). VS Code uses the `servers` key instead of `mcpServers`.
+
 Or add manually to your MCP config (`claude_desktop_config.json`, `.mcp.json`, or Cursor MCP settings):
 
 ```json
