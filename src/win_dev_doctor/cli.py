@@ -15,17 +15,20 @@ from rich.console import Console
 from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from win_dev_doctor import __version__
+from win_dev_doctor.check_diff import read_statuses, status_change
 from win_dev_doctor.checks.caches import clean_cache_dir, format_bytes, scan_caches
 from win_dev_doctor.checks.path_health import inspect_path
 from win_dev_doctor.checks.ports import kill_port, list_listening_ports
 from win_dev_doctor.fixer import apply_fixes, rollback_last_fix
-from win_dev_doctor.mcp_setup import CLIENTS, configure_client, detect_installed_clients
+from win_dev_doctor.mcp_setup import CLIENTS, configure_client, detect_installed_clients, registration_status
 from win_dev_doctor.models import CheckResult, Status
 from win_dev_doctor.path_snapshot import collect_path_snapshot, diff_snapshot, export_snapshot
 from win_dev_doctor.registry import discover_checks
 from win_dev_doctor.reporter import export_diagnostic_bundle, render_html_report, render_markdown_report
+from win_dev_doctor.schemas import REPORT_SCHEMA
 
 app = typer.Typer(
     name="wdd",
@@ -117,6 +120,38 @@ def version(
         console.print(f"Python: {platform.python_version()}")
         console.print(f"Platform: {platform.platform()}")
         console.print(f"Checks: {len(discover_checks())}")
+
+
+@app.command()
+def schema() -> None:
+    """Print the JSON Schema for check --json and path --json reports."""
+    typer.echo(json.dumps(REPORT_SCHEMA, indent=2))
+
+
+@app.command()
+def diff(before: Path, after: Path) -> None:
+    """Compare check statuses in two saved wdd check --json reports."""
+    try:
+        old = read_statuses(before)
+        new = read_statuses(after)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    table = Table("Check", "Before", "After", "Change", title="Check status changes")
+    for check_id in sorted(old.keys() | new.keys()):
+        previous, current = old.get(check_id), new.get(check_id)
+        if previous == current:
+            continue
+        table.add_row(
+            Text(check_id),
+            STATUS_BADGE[previous] if previous is not None else "-",
+            STATUS_BADGE[current] if current is not None else "-",
+            status_change(previous, current),
+        )
+    if table.row_count:
+        console.print(table)
+    else:
+        console.print("No check status changes.")
 
 
 @app.command()
@@ -834,6 +869,9 @@ def setup(
         bool,
         typer.Option("--yes", "-y", help="Apply changes without confirmation prompt."),
     ] = False,
+    status: Annotated[
+        bool, typer.Option("--status", help="Inspect client registrations without changing any files.")
+    ] = False,
 ) -> None:
     """Register win-dev-doctor in Claude Desktop, Claude Code, Cursor, or VS Code MCP config."""
     mode = runner.strip().lower()
@@ -841,6 +879,8 @@ def setup(
         console.print(f"[red]Invalid runner '{runner}'. Choose 'uvx' or 'wdd'.[/red]")
         raise typer.Exit(code=2)
     use_uvx = mode == "uvx"
+    if status and remove:
+        raise typer.BadParameter("Use --status and --remove separately.")
 
     if client:
         raw = [c.strip().lower() for c in client.split(",") if c.strip()]
@@ -855,6 +895,8 @@ def setup(
                 )
                 raise typer.Exit(code=2)
             targets = raw
+    elif status:
+        targets = list(CLIENTS)
     else:
         targets = detect_installed_clients()
         if not targets:
@@ -863,6 +905,19 @@ def setup(
                 "Specify one explicitly, e.g. `wdd setup --client claude-code` or `--client all`."
             )
             return
+
+    if status:
+        table = Table("Client", "Status", "Details", title="win-dev-doctor MCP registration")
+        has_error = False
+        for cid in targets:
+            state, detail = registration_status(cid)
+            table.add_row(CLIENTS[cid].name, state, Text(detail))
+            if state == "error":
+                has_error = True
+        console.print(table)
+        if has_error:
+            raise typer.Exit(code=1)
+        return
 
     previews = [configure_client(cid, use_uvx=use_uvx, remove=remove, dry_run=True) for cid in targets]
     pending = [p for p in previews if p.status in {"added", "updated", "removed"}]

@@ -63,6 +63,24 @@ wdd check --plain       # ASCII status tags like [WARN] and borders without colo
 Use `--strict` (or its alias `--fail-on-warn`) in CI or pre-commit hooks when warnings should fail the check.
 It also works with `--json`, which still prints the full report.
 
+To validate saved reports in CI, run `wdd schema > wdd.schema.json` and pass
+the file to a JSON Schema (Draft 2020-12) validator. The same schema accepts
+both `wdd check --json` (including `--benchmark`) and `wdd path --json`
+(including `--all`).
+
+Save a report before and after an environment change, then compare the two:
+
+```powershell
+wdd check --json > before.json
+# Make the environment change, then run the same checks again.
+wdd check --json > after.json
+wdd diff before.json after.json
+```
+
+The table matches checks by ID and shows new warnings or failures, resolved
+issues, and other status changes. A check missing from the second report is
+shown as “Not in after”: it may simply have been excluded by `--only`.
+
 ### Check the developer environment before committing
 
 Add the hook to your project's `.pre-commit-config.yaml`. Replace `<rev>` with
@@ -135,11 +153,17 @@ Auto-configure **Claude Desktop, Claude Code, Cursor, or VS Code** in one comman
 
 ```powershell
 wdd config                                # Show detected AI clients & config paths
+wdd setup --status                        # Inspect registrations without changing config files
 wdd setup --dry-run                       # Preview config changes
 wdd setup                                 # Register in detected clients
 wdd setup --client claude-desktop,cursor  # Target specific clients
 wdd ports --watch                         # Live-refresh listening dev ports
 ```
+
+`wdd setup --status` checks all four clients, including ones with no config file.
+Use `--client cursor,vscode` to narrow the list. A registered launcher is
+resolved using the current environment; a stale launcher could not be found.
+The check does not start any servers.
 
 ### Supported MCP clients
 

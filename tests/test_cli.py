@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -251,6 +252,72 @@ def test_check_json_subset() -> None:
     data = json.loads(result.stdout)
     assert isinstance(data, list)
     assert [item["id"] for item in data] == ["path", "long-paths"]
+
+
+def test_diff_compares_check_statuses_by_id(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("win_dev_doctor.cli.console", Console(width=100, color_system=None))
+    before = tmp_path / "before.json"
+    after = tmp_path / "after.json"
+    old = {"stable": "ok", "fixed": "fail", "regression": "info", "worse": "warn", "absent": "warn"}
+    new = {"new-check": "fail", "regression": "warn", "worse": "fail", "fixed": "ok", "stable": "ok"}
+    for path, statuses in [(before, old), (after, new)]:
+        path.write_text(json.dumps([{"id": k, "status": v} for k, v in statuses.items()]), encoding="utf-16")
+
+    result = runner.invoke(app, ["diff", str(before), str(after)])
+
+    assert result.exit_code == 0
+    assert "stable" not in result.stdout
+    for check_id, expected in [
+        ("fixed", ("FAIL", "OK", "Resolved")),
+        ("regression", ("INFO", "WARN", "New issue")),
+        ("worse", ("WARN", "FAIL", "Changed")),
+        ("new-check", ("-", "FAIL", "New issue")),
+        ("absent", ("WARN", "-", "Not in after")),
+    ]:
+        row = next(line for line in result.stdout.splitlines() if check_id in line)
+        assert all(value in row for value in expected)
+
+
+def test_diff_ignores_timing_and_detail_changes(tmp_path) -> None:
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    for path, duration in [(a, 1), (b, 3)]:
+        row = {"id": "path", "status": "ok", "duration_ms": duration, "summary": f"took {duration} ms"}
+        path.write_text(json.dumps([row]), encoding="utf-8")
+    result = runner.invoke(app, ["diff", str(a), str(b)])
+    assert result.exit_code == 0
+    assert "No check status changes" in result.stdout
+
+
+@pytest.mark.parametrize(("report", "error"), [
+    ({"entries": []}, "expected a JSON array"),
+    ([{"id": "git", "status": "unknown"}], "invalid status"),
+    ([{"id": "git", "status": "ok"}] * 2, "duplicate check ID"),
+])
+def test_diff_rejects_invalid_report(tmp_path, monkeypatch, report, error) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "invalid.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    result = runner.invoke(app, ["diff", path.name, path.name])
+    assert result.exit_code == 2
+    assert error in result.output
+
+
+def test_schema_describes_check_and_path_reports() -> None:
+    result = runner.invoke(app, ["schema"])
+    assert result.exit_code == 0
+    schema = json.loads(result.stdout)
+    assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    branches = {branch["type"]: branch for branch in schema["oneOf"]}
+
+    check = branches["array"]["items"]
+    finding = CheckResult(check_id="demo", name="Demo", category="test", status=Status.OK, summary="OK")
+    assert set(check["required"]) == finding.to_dict().keys()
+    assert set(check["properties"]["status"]["enum"]) == {status.value for status in Status}
+    assert check["properties"]["duration_ms"]["type"] == "number"
+
+    path = runner.invoke(app, ["path", "--json"])
+    assert path.exit_code == 0
+    assert set(branches["object"]["required"]) == json.loads(path.stdout).keys()
 
 
 @pytest.mark.parametrize("flag", ["--strict", "--fail-on-warn"])
@@ -533,6 +600,43 @@ def test_report_quiet_keeps_stdout_report_without_output(monkeypatch) -> None:
     assert result.exit_code == 0
     assert "# win-dev-doctor Report" in result.stdout
     assert "Stub Check" in result.stdout
+
+
+def test_setup_status_inspects_all_clients_without_writing(tmp_path, monkeypatch) -> None:
+    clients = ("claude-code", "claude-desktop", "cursor", "vscode")
+    paths = {cid: tmp_path / cid / "config.json" for cid in clients}
+    monkeypatch.setattr("win_dev_doctor.mcp_setup.resolve_client_path", paths.__getitem__)
+    monkeypatch.setattr("win_dev_doctor.cli.console", Console(width=180, color_system=None))
+    fixtures = {
+        "claude-code": {"mcpServers": {"other": {"command": "other"}}},
+        "cursor": {"mcpServers": {"win-dev-doctor": {"command": "missing-wdd-launcher"}}},
+        "vscode": {"servers": {"win-dev-doctor": {"command": sys.executable}}},
+    }
+    for cid, config in fixtures.items():
+        paths[cid].parent.mkdir()
+        paths[cid].write_text(json.dumps(config), encoding="utf-8-sig")
+    originals = {p: p.read_bytes() for p in paths.values() if p.exists()}
+
+    result = runner.invoke(app, ["setup", "--status"])
+
+    assert result.exit_code == 0
+    expected = {
+        "Claude Desktop": "missing", "Claude Code": "missing", "Cursor": "stale", "VS Code": "registered",
+    }
+    for client, status in expected.items():
+        assert any(client in line and status in line for line in result.stdout.splitlines())
+    assert not paths["claude-desktop"].parent.exists()
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == originals
+
+
+def test_setup_status_reports_invalid_config_for_selected_client(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".mcp.json").write_text("{invalid", encoding="utf-8")
+    result = runner.invoke(app, ["setup", "--status", "--client", "claude-code"])
+    assert result.exit_code == 1
+    assert "error" in result.stdout
+    assert "Cursor" not in result.stdout
+    assert (tmp_path / ".mcp.json").read_text(encoding="utf-8") == "{invalid"
 
 
 def test_setup_dry_run_explicit_client(tmp_path, monkeypatch) -> None:
